@@ -178,3 +178,10 @@ pub fn IK.finish(mut state: IK, mut tx: [u8; 32], mut rx: [u8; 32]) -> Option<[u
     state.phase = .Finished
     .Some(state.digest)
 }
+
+/// Retrieve the authenticated transcript hash after both flights and before
+/// the one-time split. This leaves traffic key derivation to the stream owner.
+pub fn IK.handshake_hash(state: IK) -> Option<[u8; 64]> {
+    if state.phase is .Complete { return .Some(state.digest) }
+    .None
+}

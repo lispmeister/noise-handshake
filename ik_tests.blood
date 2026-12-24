@@ -48,3 +48,23 @@ test "IK: reject the wrong responder or a truncated flight" {
     assert receiver.read(request[..95]).is_none()
     assert receiver.write(b"").is_none()
 }
+
+test "IK: completed transcript is available before the one-time split" {
+    let receiver = init_ik([2; 32], [4; 32], .None, b"test")
+    defer IK.wipe(move receiver)
+    assert receiver.handshake_hash().is_none()
+    // Start at the reply boundary. Request authentication is covered by
+    // the JS fixture above. Both flights together exceed the VM byte cap.
+    receiver.phase = .WriteReply
+    receiver.remote = noise_curve_ed.public_key([1; 32])
+    receiver.remote_ephemeral = noise_curve_ed.public_key([3; 32])
+    assert receiver.handshake_hash().is_none()
+    assert receiver.write(b"reply").is_some()
+    let hash = receiver.handshake_hash().get()?
+    let tx: [u8; 32] = [0; 32]
+    let rx: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut tx)
+    defer std.mem.volatile_zero(mut rx)
+    assert receiver.finish(mut tx, mut rx) == .Some(hash)
+    assert receiver.handshake_hash().is_none()
+}
