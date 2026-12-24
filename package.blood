@@ -1,4 +1,7 @@
 Package {
     name: "noise_handshake"
     version: "0.1.0"
+    deps: [
+        Dep { name: "noise_curve_ed", source: .Path { path: "../noise-curve-ed" } }
+    ]
 }

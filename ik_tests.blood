@@ -1,0 +1,50 @@
+namespace noise_handshake
+
+// Deterministic fixtures from noise-handshake 4.2.0 and noise-curve-ed 2.1.0.
+// Static seeds repeat 1 and 2, ephemeral seeds repeat 3 and 4.
+priv const REQUEST: str = "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1605c88a9067c5f85bd7499907d5c869548dd90bed5350bb2e7cb47efe61f60bc2a362eafa399d2a72f54b6e60e178ef099823185747232643dfc34b7fabe7e017e339df703"
+
+test "IK: initiator matches JavaScript ephemeral, encrypted static key and payload" {
+    let remote = noise_curve_ed.public_key([2; 32])
+    let sender = init_ik([1; 32], [3; 32], .Some(remote), b"test")
+    defer IK.wipe(move sender)
+    assert sender.peer().is_none()
+    let .Some(message) = sender.write(b"hello") else { assert false; return }
+    assert std.enc.hex_str(message) == REQUEST
+    assert sender.write(b"reuse").is_none()
+    assert sender.read(message).is_none()
+}
+
+test "IK: authenticate initiator and decode JS request" {
+    let receiver = init_ik([2; 32], [4; 32], .None, b"test")
+    defer IK.wipe(move receiver)
+    let .Ok(request) = try std.enc.hex_decode_vec(REQUEST) else { assert false; return }
+    let .Some(payload) = receiver.read(request) else { assert false; return }
+    assert payload.view_of() == b"hello"
+    assert receiver.peer() == .Some(noise_curve_ed.public_key([1; 32]))
+}
+
+test "IK: authentication failure prevents retries, identity disclosure and split" {
+    let receiver = init_ik([2; 32], [4; 32], .None, b"test")
+    defer IK.wipe(move receiver)
+    let .Ok(request) = try std.enc.hex_decode_vec(REQUEST) else { assert false; return }
+    request[100] = request[100] ^ 1
+    assert receiver.read(request).is_none()
+    assert receiver.peer().is_none()
+    request[100] = request[100] ^ 1
+    assert receiver.read(request).is_none()
+    let tx: [u8; 32] = [0; 32]
+    let rx: [u8; 32] = [0; 32]
+    assert receiver.finish(mut tx, mut rx).is_none()
+}
+
+test "IK: reject the wrong responder or a truncated flight" {
+    let wrong = init_ik([9; 32], [4; 32], .None, b"test")
+    defer IK.wipe(move wrong)
+    let .Ok(request) = try std.enc.hex_decode_vec(REQUEST) else { assert false; return }
+    assert wrong.read(request).is_none()
+    let receiver = init_ik([2; 32], [4; 32], .None, b"test")
+    defer IK.wipe(move receiver)
+    assert receiver.read(request[..95]).is_none()
+    assert receiver.write(b"").is_none()
+}

@@ -1,0 +1,180 @@
+namespace noise_handshake
+
+// noise-handshake v4.2.0 with the Ed25519 adapter. The initiator knows the
+// responder's static key before sending the first flight.
+@derive(Copy)
+priv enum Phase { WriteRequest, ReadRequest, WriteReply, ReadReply, Complete, Finished, Failed }
+
+pub linear struct IK {
+    priv phase: Phase
+    priv initiator: bool
+    priv seed: [u8; 32]
+    priv ephemeral: [u8; 32]
+    priv remote_ephemeral: [u8; 32]
+    priv remote: [u8; 32]
+    priv chain: [u8; 64]
+    priv digest: [u8; 64]
+    priv key: [u8; 32]
+}
+
+priv fn mix_hash(mut state: IK, bytes: [u8]) {
+    let h = std.crypto.Blake2b.new()
+    h.update(state.digest)
+    h.update(bytes)
+    state.digest = h.finish()
+}
+
+priv fn init_ik(seed: [u8; 32], ephemeral: [u8; 32], responder: Option<[u8; 32]>, prologue: [u8]) -> IK {
+    let initiator = responder.is_some()
+    let chain: [u8; 64] = [0; 64]
+    let _ = std.slice.copy_bytes(mut chain, b"Noise_IK_Ed25519_ChaChaPoly_BLAKE2b")
+    let state = IK {
+        initiator, seed, ephemeral, chain, digest: chain, key: [0; 32],
+        remote_ephemeral: [0; 32], remote: responder.unwrap_or([0; 32]),
+        phase: if initiator { .WriteRequest } else { .ReadRequest }
+    }
+    mix_hash(mut state, prologue)
+    let known = if initiator { state.remote } else { noise_curve_ed.public_key(seed) }
+    mix_hash(mut state, known)
+    move state
+}
+
+/// Supply a known responder key to initiate, or None to accept a request.
+/// Each handshake obtains a fresh ephemeral key. Always defer IK.wipe.
+pub fn IK.start(seed: [u8; 32], responder: Option<[u8; 32]>, prologue: [u8]) -> IK
+    needs { std.sys.Random } fails { std.os.Errno }
+{
+    let ephemeral = std.crypto.ed25519_keygen()?
+    defer std.mem.volatile_zero(mut ephemeral)
+    init_ik(seed, ephemeral, responder, prologue)
+}
+
+priv fn clear_keys(mut state: IK) {
+    std.mem.volatile_zero(mut state.seed)
+    std.mem.volatile_zero(mut state.ephemeral)
+    std.mem.volatile_zero(mut state.key)
+    std.mem.volatile_zero(mut state.chain)
+}
+
+pub fn IK.wipe(move state: IK) {
+    clear_keys(mut state)
+    std.mem.volatile_zero(mut state.digest)
+    let IK { phase: _, initiator: _, seed: _, ephemeral: _, remote_ephemeral: _,
+        remote: _, chain: _, digest: _, key: _ } = state
+}
+
+priv fn fail_ik(mut state: IK) -> Option<std.bytes.Bytes> {
+    clear_keys(mut state)
+    state.phase = .Failed
+    .None
+}
+
+priv fn mix_key(mut state: IK, use_static: bool, peer: [u8; 32]) -> bool {
+    let shared = if use_static {
+        noise_curve_ed.dh(peer, state.seed)
+    } else {
+        noise_curve_ed.dh(peer, state.ephemeral)
+    }
+    let .Some(point) = shared else { return false }
+    let (chain, key) = hkdf(state.chain, point)
+    std.mem.volatile_zero(mut point)
+    state.chain = chain
+    for i in 0..32 { state.key[i] = key[i] }
+    std.mem.volatile_zero(mut chain)
+    std.mem.volatile_zero(mut key)
+    true
+}
+
+// IK always mixes a fresh key before each encrypted field. The cipher nonce
+// is therefore zero for every field. The running transcript is the AD.
+priv fn put_field(mut state: IK, mut message: std.bytes.Bytes, plain: [u8]) -> bool {
+    let .Some(cipher) = seal(state.key, 0, state.digest, plain) else { return false }
+    mix_hash(mut state, cipher)
+    message.push_bytes(cipher)
+    true
+}
+
+priv fn take_field(mut state: IK, cipher: [u8]) -> Option<std.bytes.Bytes> {
+    let .Some(plain) = open(state.key, 0, state.digest, cipher) else { return .None }
+    mix_hash(mut state, cipher)
+    .Some(move plain)
+}
+
+/// Send e, es, s, ss and payload, or reply with e, ee, se and payload.
+/// Invalid order or authentication errors permanently abort the session.
+pub fn IK.write(mut state: IK, payload: [u8]) -> Option<std.bytes.Bytes> {
+    let request = state.phase is .WriteRequest
+    if !request && !(state.phase is .WriteReply) { return fail_ik(mut state) }
+    let e = noise_curve_ed.public_key(state.ephemeral)
+    let message = std.bytes.Bytes.new()
+    message.push_bytes(e)
+    mix_hash(mut state, e)
+    let remote = state.remote
+    if request {
+        if !mix_key(mut state, false, remote) { return fail_ik(mut state) }
+        let public = noise_curve_ed.public_key(state.seed)
+        if !put_field(mut state, mut message, public) { return fail_ik(mut state) }
+        if !mix_key(mut state, true, remote) { return fail_ik(mut state) }
+    } else {
+        let re = state.remote_ephemeral
+        if !mix_key(mut state, false, re) || !mix_key(mut state, false, remote) {
+            return fail_ik(mut state)
+        }
+    }
+    if !put_field(mut state, mut message, payload) { return fail_ik(mut state) }
+    state.phase = if request { .ReadReply } else { .Complete }
+    .Some(move message)
+}
+
+/// Authenticate one complete flight and return its decrypted payload.
+pub fn IK.read(mut state: IK, message: [u8]) -> Option<std.bytes.Bytes> {
+    let request = state.phase is .ReadRequest
+    if !request && !(state.phase is .ReadReply) { return fail_ik(mut state) }
+    let offset: u64 = if request { 80 } else { 32 }
+    if message.len() < offset + MAC_BYTES || message.len() > offset + MAX_CIPHERTEXT {
+        return fail_ik(mut state)
+    }
+    let re: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut re, message[..32])
+    state.remote_ephemeral = re
+    mix_hash(mut state, re)
+    if request {
+        if !mix_key(mut state, true, re) { return fail_ik(mut state) }
+        let .Some(peer) = take_field(mut state, message[32..80]) else { return fail_ik(mut state) }
+        let remote: [u8; 32] = [0; 32]
+        let _ = std.slice.copy_bytes(mut remote, peer)
+        if !mix_key(mut state, true, remote) { return fail_ik(mut state) }
+        state.remote = remote
+    } else {
+        if !mix_key(mut state, false, re) || !mix_key(mut state, true, re) {
+            return fail_ik(mut state)
+        }
+    }
+    let .Some(payload) = take_field(mut state, message[offset..]) else { return fail_ik(mut state) }
+    state.phase = if request { .WriteReply } else { .Complete }
+    .Some(move payload)
+}
+
+/// Obtain the authenticated peer after receiving its flight.
+pub fn IK.peer(state: IK) -> Option<[u8; 32]> {
+    if state.phase is .WriteReply || state.phase is .Complete || state.phase is .Finished {
+        return .Some(state.remote)
+    }
+    .None
+}
+
+/// Split once after both flights. The caller owns and must wipe TX and RX.
+/// Return the 64-byte handshake hash, or None without changing the outputs.
+pub fn IK.finish(mut state: IK, mut tx: [u8; 32], mut rx: [u8; 32]) -> Option<[u8; 64]> {
+    if !(state.phase is .Complete) { return .None }
+    let (first, second) = hkdf(state.chain, b"")
+    clear_keys(mut state)
+    for i in 0..32 {
+        tx[i] = if state.initiator { first[i] } else { second[i] }
+        rx[i] = if state.initiator { second[i] } else { first[i] }
+    }
+    std.mem.volatile_zero(mut first)
+    std.mem.volatile_zero(mut second)
+    state.phase = .Finished
+    .Some(state.digest)
+}
