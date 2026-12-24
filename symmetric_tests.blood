@@ -1,0 +1,72 @@
+namespace noise_handshake
+
+// Deterministic outputs from the JS implementations in noise-handshake v4.2.0.
+// These key bytes and messages are public fixtures, unsuitable for real traffic.
+test "HMAC-BLAKE2b: block size and hashed key threshold" {
+    let key: [u8; 129] = [0x33; 129]
+    let message = b"Hello world"
+    assert std.enc.hex_str(hmac(key[..0], message)) == "4ead18c50865ccad115f63724b40f276f3b5c2a3460cb5ef9e07b28d163c0117f79fe404b23ea69cd252badafae428607f156e71b662d315fd6c2c1a0460b2e9"
+    assert std.enc.hex_str(hmac(key[..128], message)) == "85ef7279426cde6b1e91661d20b8e2adc07c3fb9e4784ec5255864729e428a64f8380d7982a748ba6db20fe6d6292d5db649fe59b398711350c6d1b30fb007f3"
+    assert std.enc.hex_str(hmac(key, message)) == "889a056105bbc88286f392512e63339b645868abecec915f54d2805b135cdc6528dac1e2eb514a01a53b789add86e219760ded4b7e921d478d14bf009c363898"
+}
+
+test "HKDF: two outputs for a DH step and empty split input" {
+    let salt: [u8; 64] = [0x33; 64]
+    let ikm: [u8; 32] = [0x22; 32]
+    let (a, b) = hkdf(salt, ikm)
+    assert std.enc.hex_str(a) == "8c2e813f63ce403d4ae77639ec0e04151dfed8dce51f423dbf301aac17b38b8174d964bfcf29b05717ef2a9d40ea07956df41e2377041e57813fe011490e6440"
+    assert std.enc.hex_str(b) == "11b5f77748414be7788b5c53e5355a31495d4a7f824e78dfb212fc9abb20293e1dac917f452709b11e5fb3fc62c423525ae7e60d8d619ecf643602423f94422f"
+    let (tx, rx) = hkdf(salt, b"")
+    assert std.enc.hex_str(tx) == "8d40c965cc7b178458d74381fbc0659ebd487ebf87c55f6d9f3e2d72030f8d211541d5f2f13404b1f5869fec1f96f4e8f71441d98225104534c5727e445e6102"
+    assert std.enc.hex_str(rx) == "c46093171e3dad71660151d46d4c8f8a96c7936a3f7126bc2aff56adf1fdcea9c0c4e37891c59a420a1cdf2f6bbeda52692f215b4e7c10a3329b36ad699bbf62"
+}
+
+// Covers test/cipher.js constants, identity, identity with ad and size errors.
+test "ChaChaPoly: counter layout, plaintext and associated data" {
+    let key: [u8; 32] = [0x55; 32]
+    let nonce = cipher_nonce(0x04030201)
+    assert std.enc.hex_str(nonce) == "000000000102030400000000"
+    assert MAC_BYTES == 16
+    let packet = seal(key, 0, b"", b"Hello world").get()?
+    assert std.enc.hex_str(packet) == "57c479c28f112f9299ab76edd1f01211405260bd0a7cedca297fcd"
+    assert open(key, 0, b"", packet).get()?.view_of() == b"Hello world"
+    let sealed = seal(key, 0x04030201, b"version 0", b"Hello world").get()?
+    assert std.enc.hex_str(sealed) == "68b8a9bcb0d19648512b73b8c357eb8236566a604e45d68594a01b"
+    assert open(key, 0x04030201, b"version 0", sealed).get()?.view_of() == b"Hello world"
+}
+
+test "ChaChaPoly: reject every changed ciphertext or tag byte, wrong AD, key and counter" {
+    let key: [u8; 32] = [1; 32]
+    let other: [u8; 32] = [2; 32]
+    let ad = b"version 0"
+    let packet = seal(key, 0, ad, b"Hello world").get()?
+    assert open(key, 0, b"version 1", packet).is_none()
+    assert open(other, 0, ad, packet).is_none()
+    assert open(key, 2, ad, packet).is_none()
+    for i in 0..packet.len() {
+        let saved = packet.byte(i)
+        packet.set(i, saved ^ 255)
+        assert open(key, 0, ad, packet).is_none()
+        packet.set(i, saved)
+    }
+    assert open(key, 0, ad, packet).get()?.view_of() == b"Hello world"
+}
+
+test "ChaChaPoly: short tags and maximum Noise ciphertext length" {
+    let key: [u8; 32] = [3; 32]
+    let packet = seal(key, 0, b"", b"").get()?
+    assert packet.len() == 16
+    assert open(key, 0, b"", packet).get()?.is_empty()
+    for n in 0..16 {
+        assert open(key, 0, b"", packet.view_range(0, n)).is_none()
+    }
+    let bytes = std.bytes.Bytes.new()
+    bytes.resize(65520, 0)
+    assert seal(key, 1, b"", bytes).is_none()
+    bytes.resize(65536, 0)
+    assert open(key, 1, b"", bytes).is_none()
+    bytes.resize(90000, 8)
+    assert seal(key, 1, b"", bytes).is_none()
+    bytes.resize(100000, 0)
+    assert open(key, 1, b"", bytes).is_none()
+}

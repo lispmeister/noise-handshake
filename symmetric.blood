@@ -1,0 +1,77 @@
+namespace noise_handshake
+
+// Wire reference: noise-handshake 4.2.0, dc1f9c4398fa4335bbfdca5c4af25fdfdba86057.
+// See hmac.js, hkdf.js and cipher.js in this repository. The Blood cryptography
+// used here is pre-alpha and unaudited.
+
+/// HMAC using BLAKE2b-512 with a 128-byte hash block.
+pub fn hmac(key: [u8], data: [u8]) -> [u8; 64] {
+    hmac_parts(key, data, b"")
+}
+
+priv fn hmac_parts(key: [u8], first: [u8], second: [u8]) -> [u8; 64] {
+    let pad: [u8; 128] = [0; 128]
+    defer std.mem.volatile_zero(mut pad)
+    if key.len() > 128 {
+        let digest = std.crypto.blake2b_512(key)
+        for i in 0..64 { pad[i] = digest[i] }
+        std.mem.volatile_zero(mut digest)
+    } else {
+        for i in 0..key.len() { pad[i] = key[i] }
+    }
+
+    for i in 0..128 { pad[i] = pad[i] ^ 0x36 }
+    let inner = std.crypto.Blake2b.new()
+    inner.update(pad)
+    inner.update(first)
+    inner.update(second)
+    let digest = inner.finish()
+    defer std.mem.volatile_zero(mut digest)
+
+    for i in 0..128 { pad[i] = pad[i] ^ 0x36 ^ 0x5c }
+    let outer = std.crypto.Blake2b.new()
+    outer.update(pad)
+    outer.update(digest)
+    outer.finish()
+}
+
+/// Noise IK uses empty info and two full output blocks for mixKey and split.
+pub fn hkdf(salt: [u8], ikm: [u8]) -> ([u8; 64], [u8; 64]) {
+    let prk = hmac(salt, ikm)
+    defer std.mem.volatile_zero(mut prk)
+    let one: [u8; 1] = [1]
+    let two: [u8; 1] = [2]
+    let first = hmac(prk, one)
+    let second = hmac_parts(prk, first, two)
+    (first, second)
+}
+
+pub const MAC_BYTES: u64 = 16
+pub const MAX_CIPHERTEXT: u64 = 65535
+
+// The JS CipherState writes a 32-bit little-endian counter after four zero
+// bytes. The last four bytes of the IETF ChaChaPoly nonce are also zero.
+priv fn cipher_nonce(counter: u32) -> [u8; 12] {
+    let nonce: [u8; 12] = [0; 12]
+    std.bytes.store_u32_le_slice(mut nonce, 4, counter)
+    nonce
+}
+
+/// Return ciphertext followed by the tag. The caller owns the per-key counter,
+/// which must never wrap or repeat under the same key.
+pub fn seal(key: [u8; 32], counter: u32, ad: [u8], data: [u8]) -> Option<std.bytes.Bytes> {
+    if data.len() > MAX_CIPHERTEXT - MAC_BYTES { return .None }
+    let out = std.bytes.Bytes.with_capacity(data.len() + MAC_BYTES)
+    let .Ok(_) = try std.crypto.chacha20_poly1305_seal(key, cipher_nonce(counter), ad, data, mut out)
+        else { return .None }
+    .Some(move out)
+}
+
+/// Reject malformed packets and failed authentication without returning plaintext.
+pub fn open(key: [u8; 32], counter: u32, ad: [u8], data: [u8]) -> Option<std.bytes.Bytes> {
+    if data.len() < MAC_BYTES || data.len() > MAX_CIPHERTEXT { return .None }
+    let out = std.bytes.Bytes.with_capacity(data.len() - MAC_BYTES)
+    let .Ok(_) = try std.crypto.chacha20_poly1305_open(key, cipher_nonce(counter), ad, data, mut out)
+        else { return .None }
+    .Some(move out)
+}
